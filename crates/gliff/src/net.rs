@@ -339,6 +339,9 @@ pub struct Worker {
     pub status: StdSender<Status>,
     pub input: UnboundedReceiver<ToWorker>,
     pub keymap: Keymap,
+    /// Resolves, or closes, when the client quits: the session ends at its
+    /// next await, wherever it is, so it never outlives the process.
+    pub stop: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Worker {
@@ -356,36 +359,44 @@ impl Worker {
         };
         let local = tokio::task::LocalSet::new();
         let status = self.status.clone();
+        let mut stop = self.stop;
         let result: anyhow::Result<()> = local.block_on(&rt, async move {
-            match self.endpoint {
-                Endpoint::Tcp(ref addr) => {
-                    let stream = tokio::net::TcpStream::connect(addr).await?;
-                    stream.set_nodelay(true)?;
-                    let (rd, wr) = tokio::io::split(stream);
-                    session(
-                        rd,
-                        wr,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
+            let run = async move {
+                match self.endpoint {
+                    Endpoint::Tcp(ref addr) => {
+                        let stream = tokio::net::TcpStream::connect(addr).await?;
+                        stream.set_nodelay(true)?;
+                        let (rd, wr) = tokio::io::split(stream);
+                        session(
+                            rd,
+                            wr,
+                            self.video,
+                            self.frames,
+                            self.status,
+                            self.input,
+                            self.keymap,
+                        )
+                        .await
+                    }
+                    Endpoint::Ssh(ref target) => {
+                        let ssh = spawn_ssh(target)?;
+                        session(
+                            ssh.stdout,
+                            ssh.stdin,
+                            self.video,
+                            self.frames,
+                            self.status,
+                            self.input,
+                            self.keymap,
+                        )
+                        .await
+                    }
                 }
-                Endpoint::Ssh(ref target) => {
-                    let ssh = spawn_ssh(target)?;
-                    session(
-                        ssh.stdout,
-                        ssh.stdin,
-                        self.video,
-                        self.frames,
-                        self.status,
-                        self.input,
-                        self.keymap,
-                    )
-                    .await
-                }
+            };
+            tokio::select! {
+                biased;
+                _ = &mut stop => Ok(()),
+                result = run => result,
             }
         });
         if let Err(e) = result {

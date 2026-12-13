@@ -257,7 +257,8 @@ fn main() -> glib::ExitCode {
     // GTK owns argv parsing; we already parsed with clap, so pass none.
     let empty: Vec<String> = vec![];
     let code = app.run_with_args(&empty);
-    // Let the workers release the GPU before exit unloads the drivers.
+    // Stop the workers and let them release the GPU before exit unloads
+    // the drivers.
     join_workers(WORKER_EXIT_TIMEOUT);
     code
 }
@@ -451,17 +452,6 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         cli: cli.clone(),
         keymap: keymap::watch(),
     });
-
-    // The pollers hold `ui` past the window, so its sessions outlive it;
-    // close them when the app quits so their workers end.
-    {
-        let ui = Rc::downgrade(&ui);
-        app.connect_shutdown(move |_| {
-            if let Some(ui) = ui.upgrade() {
-                stop_workers(&ui);
-            }
-        });
-    }
 
     install_input_handlers(&ui, &video, &window, hotkey);
     install_resize_handler(&ui);
@@ -1183,6 +1173,7 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
     let endpoint = s.endpoint.clone();
     let video = gliff_sw::VideoMode::resolve(ui.cli.video.as_deref());
     let keymap = ui.keymap.clone();
+    let (stop_tx, stop) = tokio::sync::oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("gliff-net".into())
         .spawn(move || {
@@ -1193,41 +1184,44 @@ fn start_session(ui: Rc<App>, s: Rc<Session>) {
                 status: status_tx,
                 input: input_rx,
                 keymap,
+                stop,
             }
             .run();
         })
         .expect("spawn network thread");
-    track_worker(worker);
+    track_worker(worker, stop_tx);
 
     poll_frames(ui.clone(), s.clone(), frame_rx, generation);
     poll_status(ui, s, status_rx, generation);
 }
 
-/// Network workers not yet joined. Each decodes on the GPU and must end
-/// before exit unloads the drivers, or it crashes inside them mid-frame.
-static WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Network workers not yet joined, each with the sender that stops it.
+/// A worker decodes on the GPU and must end before exit unloads the
+/// drivers, or it crashes inside them mid-frame.
+static WORKERS: Mutex<Vec<(JoinHandle<()>, StopSender)>> = Mutex::new(Vec::new());
+
+type StopSender = tokio::sync::oneshot::Sender<()>;
 
 const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Keep a worker to join at exit; forget the ones already ended.
-fn track_worker(worker: JoinHandle<()>) {
+fn track_worker(worker: JoinHandle<()>, stop: StopSender) {
     let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-    workers.retain(|w| !w.is_finished());
-    workers.push(worker);
+    workers.retain(|(w, _)| !w.is_finished());
+    workers.push((worker, stop));
 }
 
-/// Close each session's input; its worker ends at its next await.
-fn stop_workers(ui: &App) {
-    for s in ui.sessions.borrow().iter() {
-        s.generation.set(s.generation.get() + 1);
-        s.input_tx.borrow_mut().take();
-    }
-}
-
-/// Wait at most `timeout`: a worker still connecting ignores its closed
-/// input, but has no decoder open yet.
+/// Stop every worker and wait for them, at most `timeout`. A worker stops
+/// at its next await; only a decode that hangs in the driver outlasts it.
 fn join_workers(timeout: Duration) {
     let workers = std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let workers: Vec<JoinHandle<()>> = workers
+        .into_iter()
+        .map(|(w, stop)| {
+            let _ = stop.send(());
+            w
+        })
+        .collect();
     let deadline = Instant::now() + timeout;
     while workers.iter().any(|w| !w.is_finished()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
