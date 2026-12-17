@@ -259,7 +259,7 @@ fn main() -> glib::ExitCode {
     let code = app.run_with_args(&empty);
     // Stop the workers and let them release the GPU before exit unloads
     // the drivers.
-    join_workers(WORKER_EXIT_TIMEOUT);
+    join_workers();
     code
 }
 
@@ -1211,9 +1211,9 @@ fn track_worker(worker: JoinHandle<()>, stop: StopSender) {
     workers.push((worker, stop));
 }
 
-/// Stop every worker and wait for them, at most `timeout`. A worker stops
-/// at its next await; only a decode that hangs in the driver outlasts it.
-fn join_workers(timeout: Duration) {
+/// Signal every worker before waiting up to `WORKER_EXIT_TIMEOUT` for them.
+/// A worker blocked in a synchronous call may outlast the deadline.
+fn join_workers() {
     let workers = std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
     let workers: Vec<JoinHandle<()>> = workers
         .into_iter()
@@ -1222,7 +1222,7 @@ fn join_workers(timeout: Duration) {
             w
         })
         .collect();
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + WORKER_EXIT_TIMEOUT;
     while workers.iter().any(|w| !w.is_finished()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
